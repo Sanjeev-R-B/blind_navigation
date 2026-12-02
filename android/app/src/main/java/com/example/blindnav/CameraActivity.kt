@@ -6,13 +6,20 @@ import ai.onnxruntime.OrtSession
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Matrix
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
+import android.graphics.Typeface
 import android.util.Log
 import android.util.SizeF
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.camera.core.CameraSelector
@@ -47,6 +54,10 @@ class CameraActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     // UI
     private lateinit var viewFinder: PreviewView
     private lateinit var overlayView: OverlayView
+    private lateinit var tvDashboardFps: TextView
+    private lateinit var tvActiveIds: TextView
+    private lateinit var tvDashboardObjects: TextView
+    private lateinit var tvSceneSummary: TextView
 
     // Camera / inference
     private lateinit var cameraExecutor: ExecutorService
@@ -68,8 +79,6 @@ class CameraActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private val FRAME_INTERVAL_MS    = 1000L / TARGET_FPS   // 83 ms
     private var lastFrameTimestamp   = 0L
 
-    // Alert rate-limiting: speak every N frames (36 frames × 83ms ≈ 3 seconds)
-    private val ALERT_EVERY_N_FRAMES = 36
     private var frameCount           = 0
 
     // FPS — tracked as a rolling 1-second window for on-screen display
@@ -77,14 +86,23 @@ class CameraActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var fpsFrameCount    = 0
     private var currentFps       = 0f
 
+    // Scene summary refresh interval (matches SUMMARY_EVERY_SECONDS = 4.0)
+    private val SUMMARY_INTERVAL_MS = 4000L
+    private var lastSummaryTimestamp = 0L
+    private var currentSceneSummary  = "Starting up..."
+
     // ── Lifecycle ──────────────────────────────────────────────────────────────
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        viewFinder  = findViewById(R.id.viewFinder)
-        overlayView = findViewById(R.id.overlayView)
+        viewFinder         = findViewById(R.id.viewFinder)
+        overlayView        = findViewById(R.id.overlayView)
+        tvDashboardFps     = findViewById(R.id.tvDashboardFps)
+        tvActiveIds        = findViewById(R.id.tvActiveIds)
+        tvDashboardObjects = findViewById(R.id.tvDashboardObjects)
+        tvSceneSummary     = findViewById(R.id.tvSceneSummary)
         cameraExecutor = Executors.newSingleThreadExecutor()
 
         // 1. Copy YOLO model from assets to internal storage
@@ -326,10 +344,13 @@ class CameraActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
             tensor.close(); ortResults.close()
 
-            // ── Step 3: Python — detection postprocessing ──────────────────────
+            frameCount++
+
+            // ── Step 3: Python — detection postprocessing (include low-conf for tracker) ──
             val pyDetections = pyModule.callAttr(
                 "postprocess_output",
-                flatList.toFloatArray(), numRows, numCols, frameW, frameH
+                flatList.toFloatArray(), numRows, numCols, frameW, frameH,
+                0.25, 0.45, true
             )
 
             // ── Step 4: Python — distance estimation (Phase 2) ─────────────────
@@ -337,30 +358,36 @@ class CameraActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 "estimate_distances", pyDetections, frameW, frameH
             )
 
+            // ── Step 4b: Python — multi-object tracking + ENTER/EXIT events ────
+            val pyTrackResult = pyModule.callAttr(
+                "update_tracking", pyDetections, pyEstimates, frameW, frameH, frameCount
+            ).asMap()
+            val pyTrackedEstimates = pyTrackResult[PyObject.fromJava("estimates")] ?: pyEstimates
+            val pyEvents = pyTrackResult[PyObject.fromJava("events")]
+            pyEvents?.asList()?.forEach { evObj ->
+                val ev = evObj.asMap()
+                val evType = ev[PyObject.fromJava("event")]?.toString() ?: ""
+                val evId = try { ev[PyObject.fromJava("track_id")]?.toInt() } catch (e: Exception) { null }
+                val evCls = ev[PyObject.fromJava("class")]?.toString() ?: ""
+                val evReason = ev[PyObject.fromJava("exit_reason")]?.toString() ?: ""
+                Log.d(TAG, "[EVENT] $evType #$evId $evCls $evReason".trim())
+            }
+
             // ── Step 5: Python — clipping check (Phase 2) ──────────────────────
-            val pyClipping = pyModule.callAttr("check_clipping", pyEstimates, frameH)
+            val pyClipping = pyModule.callAttr("check_clipping", pyTrackedEstimates, frameH)
 
             // ── Step 6: Python — zone status for overlay ────────────────────────
-            val pyZoneStatus = pyModule.callAttr("zone_status", pyEstimates)
+            val pyZoneStatus = pyModule.callAttr("zone_status", pyTrackedEstimates)
 
-            // ── Step 7: Python — alert text (rate-limited) ──────────────────────
-            frameCount++
-            var pyAlerts: PyObject? = null
-            if (frameCount % ALERT_EVERY_N_FRAMES == 0) {
-                pyAlerts = pyModule.callAttr("format_alerts", pyEstimates, pyClipping)
-            }
+            // ── Step 7: Python — alert text (AlertFormatter manages cooldowns) ─
+            val pyAlerts = pyModule.callAttr("format_alerts", pyTrackedEstimates, pyClipping)
 
             // ── Step 8: Speak alerts via Android TTS ────────────────────────────
-            pyAlerts?.asList()?.forEach { alertObj ->
-                val alertMap  = alertObj.asMap()
-                val text      = alertMap[PyObject.fromJava("text")]!!.toString()
-                val isPriority = alertMap[PyObject.fromJava("priority")]!!.toBoolean()
-                speakAlert(text, isPriority)
-            }
+            speakAlertBatch(pyAlerts)
 
             // ── Step 9: Map estimates → Kotlin Detection objects ─────────────────
             val detectionsList = mutableListOf<OverlayView.Detection>()
-            for (obj in pyEstimates.asList()) {
+            for (obj in pyTrackedEstimates.asList()) {
                 val m         = obj.asMap()
                 val label     = m[PyObject.fromJava("label")]!!.toString()
                 val score     = m[PyObject.fromJava("score")]!!.toFloat()
@@ -373,7 +400,9 @@ class CameraActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 val distPy    = m[PyObject.fromJava("distance")]
                 val distance: Float? = try { distPy?.toFloat() } catch (e: Exception) { null }
                 val zone      = m[PyObject.fromJava("zone")]!!.toString()
-                detectionsList.add(OverlayView.Detection(label, score, box, isNav, distance, zone))
+                val trackIdPy = m[PyObject.fromJava("track_id")]
+                val trackId: Int? = try { trackIdPy?.toInt() } catch (e: Exception) { null }
+                detectionsList.add(OverlayView.Detection(label, score, box, isNav, distance, zone, trackId))
             }
 
             // Parse zone status
@@ -386,6 +415,19 @@ class CameraActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             val clippingList  = pyClipping.asList()
             val isClippingNow = clippingList.isNotEmpty()
 
+            // Refresh scene summary every 4s (or immediately on first frame / danger / clipping)
+            val nowSummary = System.currentTimeMillis()
+            if (lastSummaryTimestamp == 0L ||
+                zoneStatus == "danger" ||
+                isClippingNow ||
+                nowSummary - lastSummaryTimestamp >= SUMMARY_INTERVAL_MS
+            ) {
+                currentSceneSummary = pyModule.callAttr(
+                    "local_scene_summary", pyTrackedEstimates, pyClipping
+                ).toString()
+                lastSummaryTimestamp = nowSummary
+            }
+
             // ── Step 10: Update UI ───────────────────────────────────────────────
             runOnUiThread {
                 overlayView.setResults(
@@ -393,6 +435,7 @@ class CameraActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     zoneStatus, zoneDist,
                     isClippingNow, currentFps
                 )
+                updateDashboardUi(detectionsList, currentSceneSummary, currentFps)
             }
 
             // ── FPS — rolling 1-second window, shown on screen ───────────────────
@@ -447,9 +490,83 @@ class CameraActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         return FloatBuffer.wrap(floatArray)
     }
 
-    private fun speakAlert(text: String, priority: Boolean) {
-        if (!ttsReady) return
-        val queueMode = if (priority) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-        tts?.speak(text, queueMode, null, text.hashCode().toString())
+    private fun updateDashboardUi(
+        detections: List<OverlayView.Detection>,
+        sceneSummary: String,
+        fps: Float
+    ) {
+        tvDashboardFps.text = "FPS: ${String.format("%.1f", fps)}"
+        tvSceneSummary.text = sceneSummary
+
+        val activeIds = detections.mapNotNull { it.trackId }.distinct()
+        tvActiveIds.text = if (activeIds.isEmpty()) "—" else activeIds.joinToString(" ") { "#$it" }
+
+        val sb = SpannableStringBuilder()
+        var shown = 0
+        for (det in detections) {
+            val dist = det.distance ?: continue
+            if (shown > 0) sb.append("\n")
+
+            if (det.trackId != null) {
+                val idStart = sb.length
+                sb.append("#${det.trackId} ")
+                val idEnd = sb.length
+                sb.setSpan(ForegroundColorSpan(Color.rgb(0, 255, 255)), idStart, idEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(StyleSpan(Typeface.BOLD), idStart, idEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+
+            val labelStart = sb.length
+            sb.append(det.label)
+            val labelEnd = sb.length
+            sb.setSpan(ForegroundColorSpan(Color.rgb(230, 230, 230)), labelStart, labelEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+            sb.append("  ")
+
+            val (riskColor, riskTag) = when {
+                dist <= 0.8f -> Color.rgb(239, 68, 68) to "DANGER"
+                dist <= 1.5f -> Color.rgb(255, 140, 0) to "CAUTION"
+                dist <= 3.0f -> Color.rgb(30, 200, 30) to "SAFE"
+                else         -> Color.rgb(180, 180, 180) to "OK"
+            }
+            val riskStart = sb.length
+            sb.append("${String.format("%.1f", dist)}m $riskTag")
+            val riskEnd = sb.length
+            sb.setSpan(ForegroundColorSpan(riskColor), riskStart, riskEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(StyleSpan(Typeface.BOLD), riskStart, riskEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+            shown++
+            if (shown >= 7) break
+        }
+
+        if (shown == 0) {
+            tvDashboardObjects.setTextColor(Color.rgb(180, 180, 180))
+            tvDashboardObjects.text = "No objects in range"
+        } else {
+            tvDashboardObjects.text = sb
+        }
+    }
+
+    private fun speakAlertBatch(pyAlerts: PyObject?) {
+        val alertList = pyAlerts?.asList() ?: return
+        if (alertList.isEmpty()) return
+
+        var flushedThisBatch = false
+        for (alertObj in alertList) {
+            val alertMap   = alertObj.asMap()
+            val text       = alertMap[PyObject.fromJava("text")]?.toString() ?: continue
+            val isPriority = alertMap[PyObject.fromJava("priority")]?.toBoolean() ?: false
+            Log.d(TAG, "[ALERT] priority=$isPriority text=$text")
+
+            if (!ttsReady) continue
+            // Flush stale speech at most once per batch so lower-risk priority alerts
+            // in the same frame do not cancel higher-risk alerts ahead of them.
+            val queueMode = if (isPriority && !flushedThisBatch) {
+                flushedThisBatch = true
+                TextToSpeech.QUEUE_FLUSH
+            } else {
+                TextToSpeech.QUEUE_ADD
+            }
+            tts?.speak(text, queueMode, null, "${System.nanoTime()}_${text.hashCode()}")
+        }
     }
 }
