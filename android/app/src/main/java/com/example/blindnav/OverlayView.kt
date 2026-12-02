@@ -31,7 +31,8 @@ class OverlayView @JvmOverloads constructor(
         val box: IntArray,            // [x1, y1, x2, y2] in frame pixels
         val isNavRelevant: Boolean,
         val distance: Float?,         // metres, null if unknown
-        val zone: String              // "left" | "centre" | "right"
+        val zone: String,             // "left" | "centre" | "right"
+        val trackId: Int? = null      // persistent tracker ID when confirmed
     )
 
     // ── State ──────────────────────────────────────────────────────────────────
@@ -91,6 +92,15 @@ class OverlayView @JvmOverloads constructor(
         textSize    = 32f
         isAntiAlias = true
         typeface    = Typeface.DEFAULT
+    }
+
+    // ── Track ID text: "#1" — CYAN inside top-left of box (draw_track_ids) ──
+    private val paintTrackId = Paint().apply {
+        color       = Color.rgb(0, 255, 255)
+        textSize    = 36f
+        isAntiAlias = true
+        typeface    = Typeface.DEFAULT_BOLD
+        setShadowLayer(4f, 1f, 1f, Color.BLACK)
     }
 
     // ── FPS text: "FPS: 14.2" — GREEN (0,255,0) at top-left ─────────────────
@@ -159,6 +169,11 @@ class OverlayView @JvmOverloads constructor(
 
             // ── Box (bbox_renderer: cv2.rectangle thickness=2) ─────────────────
             canvas.drawRect(x1, y1, x2, y2, paintBox)
+
+            // ── Track ID: "#1" inside top-left of box (draw_track_ids) ────────
+            if (det.trackId != null) {
+                canvas.drawText("#${det.trackId}", x1 + 8f, maxOf(36f, y1 + 36f), paintTrackId)
+            }
 
             // ── Label badge: "person 0.87" — coloured bg, black text ───────────
             val labelText = "${det.label} ${String.format("%.2f", det.score)}"

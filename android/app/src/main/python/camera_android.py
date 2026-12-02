@@ -5,6 +5,7 @@ pure python pipeline from blind_nav/.
 """
 
 import sys
+import time
 import numpy as np
 
 # ── Mock dependencies unavailable in Android ─────────────────────────────────
@@ -22,13 +23,42 @@ from blind_nav.phase1_detection.detection.yolo_detector import COCO_CLASSES, NAV
 import blind_nav.phase2_distance.distance.pinhole_estimator as pinhole_estimator
 import blind_nav.phase2_distance.utils.clip_detector as clip_detector
 from blind_nav.phase2_distance.audio.alert_formatter import AlertFormatter
+from blind_nav.phase2_distance.tracking.tracker import Tracker
+from blind_nav.phase2_distance.tracking.events import EventEmitter
 
 # ── Zone thresholds (metres) ────────────────────────────────────────────────
 DANGER_THRESHOLD  = 0.8
 CAUTION_THRESHOLD = 1.5
 SAFE_THRESHOLD    = 3.0
+LOW_CONF_THRESHOLD = 0.10
 
 formatter = AlertFormatter()
+tracker = Tracker()
+_emitter = None
+_emitter_dims = None
+
+
+def _get_emitter(frame_w, frame_h):
+    global _emitter, _emitter_dims
+    dims = (int(frame_w), int(frame_h))
+    if _emitter is None or _emitter_dims != dims:
+        _emitter = EventEmitter(dims[0], dims[1])
+        _emitter_dims = dims
+    return _emitter
+
+
+def reset_tracking():
+    """Reset tracker and event emitter state (useful for tests or camera restarts)."""
+    global tracker, _emitter, _emitter_dims
+    tracker = Tracker()
+    _emitter = None
+    _emitter_dims = None
+
+
+def reset_alerts():
+    """Reset AlertFormatter state (useful for tests)."""
+    global formatter
+    formatter = AlertFormatter()
 
 def set_focal_length(focal_px: float):
     """
@@ -76,15 +106,17 @@ def _nms(boxes, scores, iou_threshold=0.45):
     return kept
 
 def postprocess_output(raw_floats, num_rows, num_cols, frame_w, frame_h,
-                        conf_threshold=0.25, iou_threshold=0.45):
+                        conf_threshold=0.25, iou_threshold=0.45, include_low=False):
     """
     Decode raw YOLOv8 ONNX output tensor into detection dicts.
+    When include_low=True, keeps boxes down to LOW_CONF_THRESHOLD for two-stage tracking.
     """
+    thresh = LOW_CONF_THRESHOLD if include_low else conf_threshold
     output = np.array(raw_floats, dtype=np.float32).reshape(num_rows, num_cols).T
     scores_all = np.max(output[:, 4:], axis=1)
     class_ids  = np.argmax(output[:, 4:], axis=1)
 
-    mask = scores_all > conf_threshold
+    mask = scores_all >= thresh
     output    = output[mask]
     scores    = scores_all[mask]
     class_ids = class_ids[mask]
@@ -125,17 +157,43 @@ def postprocess_output(raw_floats, num_rows, num_cols, frame_w, frame_h,
 # PHASE 2 — Distance estimation
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def estimate_distances(detections, frame_w, frame_h):
+def estimate_distances(detections, frame_w, frame_h, conf_threshold=0.25):
+    high_dets = [d for d in detections if d.get("score", 1.0) >= conf_threshold]
     # Delegate to the real implementation in blind_nav
-    estimates = pinhole_estimator.estimate_all(detections, frame_w)
-    
-    # Kotlin expects "is_nav_relevant" to be present, but pinhole_estimator 
+    estimates = pinhole_estimator.estimate_all(high_dets, frame_w)
+
+    # Kotlin expects "is_nav_relevant" to be present, but pinhole_estimator
     # doesn't carry it over, so we need to inject it back.
-    det_map = {str(d['box']): d.get('is_nav_relevant', False) for d in detections}
+    det_map = {(d['label'], str(d['box'])): d.get('is_nav_relevant', False) for d in high_dets}
     for est in estimates:
-        est['is_nav_relevant'] = det_map.get(str(est['box']), False)
-        
+        est['is_nav_relevant'] = det_map.get((est['label'], str(est['box'])), False)
+
     return estimates
+
+
+def update_tracking(all_detections, estimates, frame_w, frame_h, frame_index=0):
+    """
+    Run two-stage multi-object tracking on all detections (including low-confidence boxes),
+    record per-track distance history, emit ENTER/EXIT events, and attach track_id to estimates.
+    """
+    t_now = time.time()
+    emitter = _get_emitter(frame_w, frame_h)
+    tracks = tracker.update(all_detections, t_now)
+
+    box_to_track_id = {}
+    for tr in tracks:
+        est = pinhole_estimator.estimate(tr.label, tr.box, frame_w)
+        tr.add_history(t_now, est["distance"])
+        box_to_track_id[tuple(int(v) for v in tr.last_bbox)] = tr.id
+
+    for est in estimates:
+        est["track_id"] = box_to_track_id.get(tuple(int(v) for v in est["box"]))
+
+    events = emitter.process(tracks, tracker.removed_this_frame, t_now, int(frame_index))
+    return {
+        "estimates": estimates,
+        "events": events,
+    }
 
 def zone_status(estimates):
     reliable = [e for e in estimates if e.get("distance") is not None and e.get("reliable")]
@@ -150,6 +208,29 @@ def zone_status(estimates):
     elif d <= SAFE_THRESHOLD:
         return {"status": "safe",    "distance": float(d)}
     return {"status": "clear", "distance": float(d)}
+
+
+def local_scene_summary(estimates, clipping_labels):
+    """Build concise scene summary text matching run_phase2.local_scene_summary()."""
+    reliable = [e for e in estimates if e.get("distance") is not None and e.get("reliable")]
+    if not reliable:
+        return "No reliable objects detected."
+
+    nearest = reliable[0]
+    label = str(nearest.get("label", "object"))
+    dist = nearest["distance"]
+
+    parts = [f"Nearest {label} at {dist:.1f}m"]
+    if clipping_labels:
+        parts.append("clipping risk detected")
+    if dist <= DANGER_THRESHOLD:
+        parts.append("danger")
+    elif dist <= CAUTION_THRESHOLD:
+        parts.append("caution")
+    elif dist <= SAFE_THRESHOLD:
+        parts.append("safe")
+
+    return ", ".join(parts) + "."
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # PHASE 2 — Clipping detection

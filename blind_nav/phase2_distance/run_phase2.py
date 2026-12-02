@@ -141,6 +141,12 @@ def draw_dashboard(dashboard_area, estimates, scene_summary, fps_value):
 
     cv2.putText(dashboard_area, "Objects", (20, y),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.68, (255, 255, 255), 2, cv2.LINE_AA)
+    active_ids = " ".join(
+        f"#{det['track_id']}" for det in estimates if det.get("track_id") is not None
+    )
+    if active_ids:
+        cv2.putText(dashboard_area, active_ids[:18], (125, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 0), 2, cv2.LINE_AA)
     y += 28
 
     shown = 0
@@ -149,9 +155,11 @@ def draw_dashboard(dashboard_area, estimates, scene_summary, fps_value):
             continue
         color, risk = get_risk_color(det['distance'])
         label = str(det.get('label', 'object'))
+        tid = det.get('track_id')
+        display_label = f"#{tid} {label}" if tid is not None else label
         distance = det['distance']
 
-        cv2.putText(dashboard_area, label[:20], (20, y),
+        cv2.putText(dashboard_area, display_label[:22], (20, y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.52, (230, 230, 230), 1, cv2.LINE_AA)
         y += 19
         cv2.putText(dashboard_area, f"{distance:.1f}m   {risk}", (26, y),
@@ -222,6 +230,9 @@ def run():
         # before render() draws anything on it.
 
         estimates = estimate_all(detections, w)
+        box_to_track_id = {tuple(int(v) for v in tr.last_bbox): tr.id for tr in tracks}
+        for est in estimates:
+            est['track_id'] = box_to_track_id.get(tuple(int(v) for v in est['box']))
         clipping = check_all(estimates, h)
 
         frame = render(frame, detections)
