@@ -1,4 +1,4 @@
-package com.example.blindnav
+cpackage com.example.blindnav
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
@@ -48,7 +48,7 @@ class CameraActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     // Set this to a value > 0 (e.g., 1400f) to manually override the focal length.
     // Set to null to use the mathematically correct automatic calculation.
-    private val HARDCODED_FOCAL_LENGTH_PX: Float? = 1400f
+    private val HARDCODED_FOCAL_LENGTH_PX: Float? = null
 
 
     // UI
