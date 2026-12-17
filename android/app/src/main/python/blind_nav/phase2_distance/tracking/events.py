@@ -15,6 +15,7 @@ Event record:
   {event, track_id, class, confidence, distance, timestamp, frame_index, bbox, exit_reason}
 """
 
+
 class EventEmitter:
     def __init__(self, frame_w, frame_h, edge_margin=0.03, max_distance=None):
         """

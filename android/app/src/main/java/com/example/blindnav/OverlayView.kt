@@ -1,4 +1,18 @@
-package com.example.blindnav
+git checkout --theirs android/app/src/main/python/blind_nav/phase2_distance/audio/alert_formatter.py android/app/src/main/python/blind_nav/phase2_distance/distance/known_heights.json android/app/src/main/python/blind_nav/phase2_distance/tracking/events.py
+Updated 3 paths from the index
+
+trupthi@Trupthi MINGW64 ~/blind_navigation (feature/android-tracking-sync)
+$ git status 
+On branch feature/android-tracking-sync
+Unmerged paths:
+  (use "git restore --staged <file>..." to unstage)
+  (use "git add <file>..." to mark resolution)
+        both modified:   android/app/src/main/python/blind_nav/phase2_distance/audio/alert_formatter.py
+        both modified:   android/app/src/main/python/blind_nav/phase2_distance/distance/known_heights.json
+        both added:      android/app/src/main/python/blind_nav/phase2_distance/tracking/events.py    
+
+no changes added to commit (use "git add" and/or "git commit -a")
+ package com.example.blindnav
 
 import android.content.Context
 import android.graphics.Canvas

@@ -140,35 +140,7 @@ class AlertFormatter:
             msg = f"{label.capitalize()}, stop!"
         return msg, True   # (text, is_priority)
 
-    def _suggest_move(self, zone, estimates):
-        """
-        Suggest moving toward a non-dangerous side ('Move left.' / 'Move right.')
-        or 'Stop.' if both sides have close (<= CAUTION_DISTANCE) obstacles.
-        """
-        zone_min = {"left": float("inf"), "centre": float("inf"), "right": float("inf")}
-        for e in estimates:
-            d = e.get("distance")
-            z = e.get("zone")
-            if d is not None and e.get("reliable") and z in zone_min:
-                if d < zone_min[z]:
-                    zone_min[z] = d
-
-        left_clear = zone_min["left"] > CAUTION_DISTANCE
-        right_clear = zone_min["right"] > CAUTION_DISTANCE
-
-        if zone == "left":
-            return "Move right." if right_clear else "Stop."
-        if zone == "right":
-            return "Move left." if left_clear else "Stop."
-        if left_clear and right_clear:
-            return "Move left." if zone_min["left"] > zone_min["right"] else "Move right."
-        if left_clear:
-            return "Move left."
-        if right_clear:
-            return "Move right."
-        return "Stop."
-
-    def format_distance(self, result, guidance=""):
+    def format_distance(self, result):
         """
         Normal distance alert.
         Returns (text, is_priority) or None if suppressed.
@@ -221,9 +193,8 @@ class AlertFormatter:
                     f"{distance:.1f} metres{zone_str}. Stop!"
                 )
             else:
-                # Clean, concise: "Person, very close on the left. Move right."
-                suffix = f" {guidance}" if guidance else ""
-                text = f"{label.capitalize()}, very close{zone_str}.{suffix}"
+                # Clean, concise: "Person, very close"
+                text = f"{label.capitalize()}, very close{zone_str}."
 
         # --- CAUTION zone 0.8 – 1.5 m ---
         elif distance <= 1.5:
@@ -270,8 +241,7 @@ class AlertFormatter:
         # Change 4: removed the `if result["label"] in clipping_labels: continue` guard
         distance_alerts = []
         for result in estimates:
-            guidance = self._suggest_move(result["zone"], estimates)
-            formatted = self.format_distance(result, guidance=guidance)
+            formatted = self.format_distance(result)
             if formatted:
                 distance_alerts.append({
                     "alert": formatted,
