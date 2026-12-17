@@ -309,7 +309,8 @@ Ensure you are in the `blind_nav` directory and run:
 
 ```bash
 cd blind_nav
-python phase2_distance/run_phase2.py
+
+
 ```
 
 ---
