@@ -1,4 +1,4 @@
-cpackage com.example.blindnav
+package com.example.blindnav
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
